@@ -1,35 +1,71 @@
 #update dependencie yt-dlp when is release
-name: Update dependencies
+name: Check yt-dlp update
 
 on:
   schedule:
-    - cron: "0 8 1,16 * *"
+    - cron: "0 8 */10 * *"   # días 1, 11, 21, 31 de cada mes
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  issues: write
 
 jobs:
-  update:
+  check:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
+      - name: Check yt-dlp version and release age
+        id: check
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, re, urllib.request
+          from datetime import datetime, timezone
 
-      - name: Update yt-dlp
-        run: uv lock --upgrade-package yt-dlp
+          # Versión actual desde uv.lock (o requirements/pyproject si lo prefieres)
+          current = None
+          with open("uv.lock") as f:
+              txt = f.read()
+          m = re.search(r'name = "yt-dlp"\s+version = "([^"]+)"', txt)
+          if m:
+              current = m.group(1)
 
-      - name: Check changes
-        run: git diff uv.lock
+          data = json.load(urllib.request.urlopen("https://pypi.org/pypi/yt-dlp/json"))
+          latest = data["info"]["version"]
+          uploaded = data["releases"][latest][0]["upload_time_iso_8601"]
+          dt = datetime.fromisoformat(uploaded.replace("Z", "+00:00"))
+          age = (datetime.now(timezone.utc) - dt).days
 
-      - name: Create PR
-        uses: peter-evans/create-pull-request@v7
+          outdated = current != latest and age >= 15
+          print(f"current={current}")
+          print(f"latest={latest}")
+          print(f"age={age}")
+          print(f"notify={'true' if outdated else 'false'}")
+          EOF
+
+      - name: Create issue if update is needed
+        if: steps.check.outputs.notify == 'true'
+        uses: actions/github-script@v7
         with:
-          commit-message: "chore(deps): update yt-dlp"
-          title: "chore(deps): update yt-dlp"
-          body: "Automated update of yt-dlp to the latest stable release."
-          branch: "deps/update-yt-dlp"
+          script: |
+            const latest = '${{ steps.check.outputs.latest }}';
+            const current = '${{ steps.check.outputs.current }}';
+            const title = `Actualizar yt-dlp a ${latest}`;
+
+            // Evitar issues duplicados
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'dependencies'
+            });
+            if (issues.some(i => i.title === title)) return;
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              labels: ['dependencies'],
+              body: `Hay una nueva versión de yt-dlp (**${latest}**) publicada hace ${{ steps.check.outputs.age }} días.\n\nVersión actual: **${current}**\n\nPara actualizar:\n\`\`\`\nuv lock --upgrade-package yt-dlp\n\`\`\`\n\nhttps://pypi.org/project/yt-dlp/#history`
+            });
